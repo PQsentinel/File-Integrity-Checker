@@ -73,6 +73,10 @@ def load_ignore_patterns(config_path):
         with open(config_path, "r") as file:
             config = json.load(file)
 
+        if not isinstance(config, dict):
+            print("Invalid config format. Using defaults.")
+            return default_patterns
+
         patterns = config.get("ignore_patterns", [])
 
         if not isinstance(patterns, list) or not all(
@@ -81,7 +85,7 @@ def load_ignore_patterns(config_path):
             print("Invalid ignore configuration. Using defaults.")
             return default_patterns
 
-        return list(set(default_patterns + patterns))
+        return list(dict.fromkeys(default_patterns + patterns))
 
     except FileNotFoundError:
         print("Config file not found. Using default ignore patterns.")
@@ -158,12 +162,9 @@ def build_snapshot(
             if file_hash is not None:
                 snapshot[relative_path] = file_hash
 
-            # Preserve the previous hash if the file still exists
-            # but cannot currently be read.
-            elif (
-                relative_path in previous_snapshot
-                and os.path.exists(file_path)
-            ):
+            # Preserve the previous hash after a read failure.
+            # A later scan can confirm whether the file disappeared.
+            elif relative_path in previous_snapshot:
                 snapshot[relative_path] = previous_snapshot[
                     relative_path
                 ]
@@ -287,7 +288,10 @@ def setup_logger():
     logger.setLevel(logging.INFO)
     logger.propagate = False
 
-    logger.handlers.clear()
+    # Close previous handlers before creating a new one
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
 
     handler = logging.FileHandler(
         "filewatch.log",
@@ -331,69 +335,77 @@ def watch_folder(
 ):
     logger = setup_logger()
 
-    ignore_patterns = load_ignore_patterns(config_path)
-
-    baseline = load_baseline(baseline_path)
-
-    if baseline is None:
-        print("Cannot start monitoring without a valid baseline.")
-        logger.error("Monitoring could not start: invalid baseline.")
-        return
-
-    previous_snapshot = build_snapshot(
-        folder_path,
-        ignore_patterns,
-        logger,
-        baseline
-    )
-
-    if previous_snapshot is None:
-        logger.error("Initial folder scan failed.")
-        return
-
-    print("\n===== FILE INTEGRITY MONITOR =====")
-    print(f"Monitoring folder: {folder_path}")
-    print(f"Interval: {interval} seconds")
-    print("Press Ctrl+C to stop monitoring.")
-    print("==================================\n")
-
-    logger.info("File integrity monitoring started.")
-
-    # Compare the current folder with the saved baseline once.
-    initial_changes = compare_snapshots(
-        baseline, previous_snapshot
-    )
-
-    report_watch_changes(initial_changes, logger)
-
     try:
-        while True:
-            time.sleep(interval)
+        ignore_patterns = load_ignore_patterns(config_path)
 
-            current_snapshot = build_snapshot(
-                folder_path,
-                ignore_patterns,
-                logger,
-                previous_snapshot
-            )
+        baseline = load_baseline(baseline_path)
 
-            if current_snapshot is None:
-                logger.error("Folder scan failed. Retrying.")
-                continue
+        if baseline is None:
+            print("Cannot start monitoring without a valid baseline.")
+            logger.error("Monitoring could not start: invalid baseline.")
+            return
 
-            changes = compare_snapshots(
-                previous_snapshot,
-                current_snapshot
-            )
+        previous_snapshot = build_snapshot(
+            folder_path,
+            ignore_patterns,
+            logger,
+            baseline
+        )
 
-            if any(changes.values()):
-                report_watch_changes(changes, logger)
+        if previous_snapshot is None:
+            logger.error("Initial folder scan failed.")
+            return
 
-            previous_snapshot = current_snapshot
+        print("\n===== FILE INTEGRITY MONITOR =====")
+        print(f"Monitoring folder: {folder_path}")
+        print(f"Interval: {interval} seconds")
+        print("Press Ctrl+C to stop monitoring.")
+        print("==================================\n")
 
-    except KeyboardInterrupt:
-        print("\nMonitoring stopped safely.")
-        logger.info("File integrity monitoring stopped by user.")
+        logger.info("File integrity monitoring started.")
+
+        # Compare the current folder with the saved baseline once.
+        initial_changes = compare_snapshots(
+            baseline, previous_snapshot
+        )
+
+        report_watch_changes(initial_changes, logger)
+
+        try:
+            while True:
+                time.sleep(interval)
+
+                current_snapshot = build_snapshot(
+                    folder_path,
+                    ignore_patterns,
+                    logger,
+                    previous_snapshot
+                )
+
+                if current_snapshot is None:
+                    logger.error("Folder scan failed. Retrying.")
+                    continue
+
+                changes = compare_snapshots(
+                    previous_snapshot,
+                    current_snapshot
+                )
+
+                if any(changes.values()):
+                    report_watch_changes(changes, logger)
+
+                previous_snapshot = current_snapshot
+
+        except KeyboardInterrupt:
+            print("\nMonitoring stopped safely.")
+            logger.info("File integrity monitoring stopped by user.")
+
+    finally:
+        # Close the log file handler when monitoring ends.
+        for handler in logger.handlers[:]:
+            handler.flush()
+            logger.removeHandler(handler)
+            handler.close()
 
 
 # COMMAND HANDLER

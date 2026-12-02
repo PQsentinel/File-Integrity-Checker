@@ -2,11 +2,14 @@
 import hashlib
 import os
 
+import hash_checker
+
 from hash_checker import (
     build_snapshot,
     compare_snapshots,
     save_baseline,
-    load_baseline
+    load_baseline,
+    load_ignore_patterns
 )
 
 
@@ -125,3 +128,60 @@ def test_save_and_load_baseline(tmp_path):
     loaded_baseline = load_baseline(baseline_path)
 
     assert loaded_baseline == baseline
+
+
+# TEST 8: Handle invalid configuration structure
+def test_load_ignore_patterns_invalid_structure(tmp_path):
+    config_path = tmp_path / "config.json"
+
+    config_path.write_text("[]")
+
+    patterns = load_ignore_patterns(config_path)
+
+    assert isinstance(patterns, list)
+    assert "*.tmp" in patterns
+    assert ".git" in patterns
+
+
+# TEST 9: Preserve a file's previous hash if it disappears during scanning
+def test_preserve_hash_if_file_disappears_during_scan(
+    tmp_path, monkeypatch
+):
+    file_path = tmp_path / "vanish.txt"
+    file_path.write_text("Temporary file")
+
+    previous_snapshot = {
+        "vanish.txt": "previous_hash"
+    }
+
+    # Simulate a file disappearing just as the program tries to hash it.
+    def simulate_disappearing_file(path, logger=None):
+        os.remove(path)
+        return None
+
+    monkeypatch.setattr(
+        hash_checker,
+        "hash_file",
+        simulate_disappearing_file
+    )
+
+    # First scan: preserve the previous hash.
+    first_snapshot = build_snapshot(
+        tmp_path,
+        previous_snapshot=previous_snapshot
+    )
+
+    assert first_snapshot == previous_snapshot
+
+    # Second scan: the file is now genuinely absent.
+    second_snapshot = build_snapshot(
+        tmp_path,
+        previous_snapshot=first_snapshot
+    )
+
+    changes = compare_snapshots(
+        first_snapshot,
+        second_snapshot
+    )
+
+    assert changes["deleted"] == ["vanish.txt"]
