@@ -3,10 +3,13 @@ import hashlib
 import os
 import json
 import sys
+import time
+import fnmatch
+import logging
 
 
 # WEEK 1: Calculate the SHA-256 hash of one file
-def hash_file(path):
+def hash_file(path, logger=None):
     sha256_hash = hashlib.sha256()
 
     try:
@@ -21,8 +24,14 @@ def hash_file(path):
 
         return sha256_hash.hexdigest()
 
-    except OSError:
-        print(f"Could not read the file: {path}")
+    except OSError as error:
+        message = f"Could not read {path}: {error}"
+
+        if logger:
+            logger.warning(message)
+        else:
+            print(message)
+
         return None
 
 
@@ -42,26 +51,133 @@ def scan_folder(folder_path):
                 print(f"{filename}: {file_hash}")
 
 
-# WEEK 2: Build a snapshot of files and their hashes
-def build_snapshot(folder_path):
+# WEEK 3: Check whether a path matches an ignore pattern
+def is_ignored(relative_path, ignore_patterns):
+    parts = relative_path.replace("\\", "/").split("/")
+
+    for pattern in ignore_patterns:
+        if fnmatch.fnmatchcase(relative_path, pattern):
+            return True
+
+        if any(fnmatch.fnmatchcase(part, pattern) for part in parts):
+            return True
+
+    return False
+
+
+# WEEK 3: Load ignore patterns from configuration
+def load_ignore_patterns(config_path):
+    default_patterns = ["*.tmp", ".git"]
+
+    try:
+        with open(config_path, "r") as file:
+            config = json.load(file)
+
+        patterns = config.get("ignore_patterns", [])
+
+        if not isinstance(patterns, list) or not all(
+            isinstance(pattern, str) for pattern in patterns
+        ):
+            print("Invalid ignore configuration. Using defaults.")
+            return default_patterns
+
+        return list(set(default_patterns + patterns))
+
+    except FileNotFoundError:
+        print("Config file not found. Using default ignore patterns.")
+        return default_patterns
+
+    except (OSError, json.JSONDecodeError):
+        print("Could not read config. Using default ignore patterns.")
+        return default_patterns
+
+
+# WEEK 2 + WEEK 3: Build a recursive snapshot
+def build_snapshot(
+    folder_path,
+    ignore_patterns=None,
+    logger=None,
+    previous_snapshot=None
+):
     snapshot = {}
+    ignore_patterns = ignore_patterns or []
+    previous_snapshot = previous_snapshot or {}
 
     if not os.path.isdir(folder_path):
         print(f"Folder does not exist: {folder_path}")
         return None
 
-    for root, _, files in os.walk(folder_path):
+    failed_directories = []
+
+    # Handle directories that cannot be accessed
+    def handle_walk_error(error):
+        message = f"Directory access error: {error}"
+
+        if logger:
+            logger.warning(message)
+        else:
+            print(message)
+
+        if error.filename:
+            failed_path = os.path.relpath(
+                error.filename, folder_path
+            )
+            failed_directories.append(failed_path)
+
+    for root, dirs, files in os.walk(
+        folder_path,
+        onerror=handle_walk_error
+    ):
+
+        # Ignore selected directories
+        relative_root = os.path.relpath(root, folder_path)
+
+        if relative_root == ".":
+            relative_root = ""
+
+        dirs[:] = [
+            directory for directory in dirs
+            if not is_ignored(
+                os.path.join(relative_root, directory),
+                ignore_patterns
+            )
+        ]
+
         for filename in files:
             file_path = os.path.join(root, filename)
 
             relative_path = os.path.relpath(
                 file_path, folder_path
-            )
+            ).replace("\\", "/")
 
-            file_hash = hash_file(file_path)
+            if is_ignored(relative_path, ignore_patterns):
+                continue
+
+            file_hash = hash_file(file_path, logger)
 
             if file_hash is not None:
                 snapshot[relative_path] = file_hash
+
+            # Preserve the previous hash if the file still exists
+            # but cannot currently be read.
+            elif (
+                relative_path in previous_snapshot
+                and os.path.exists(file_path)
+            ):
+                snapshot[relative_path] = previous_snapshot[
+                    relative_path
+                ]
+
+    # Preserve files inside directories that could not be scanned.
+    for failed_directory in failed_directories:
+        prefix = failed_directory.replace("\\", "/")
+
+        for path, file_hash in previous_snapshot.items():
+            if (
+                path == prefix
+                or path.startswith(prefix + "/")
+            ):
+                snapshot.setdefault(path, file_hash)
 
     return snapshot
 
@@ -106,7 +222,7 @@ def load_baseline(baseline_path):
         return None
 
 
-# WEEK 2: Compare the baseline with the current snapshot
+# WEEK 2: Compare two snapshots
 def compare_snapshots(baseline, current):
     baseline_files = set(baseline.keys())
     current_files = set(current.keys())
@@ -165,31 +281,182 @@ def check_changes(baseline, current):
     print("\n=================================")
 
 
+# WEEK 3: Configure structured logging
+def setup_logger():
+    logger = logging.getLogger("FileWatch")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    logger.handlers.clear()
+
+    handler = logging.FileHandler(
+        "filewatch.log",
+        encoding="utf-8"
+    )
+
+    formatter = logging.Formatter(
+        "%(asctime)s | %(levelname)s | %(message)s"
+    )
+
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+
+    return logger
+
+
+# WEEK 3: Record and display detected changes
+def report_watch_changes(changes, logger):
+    alerts = {
+        "added": ("ADDED", "\033[92m"),
+        "modified": ("MODIFIED", "\033[93m"),
+        "deleted": ("DELETED", "\033[91m")
+    }
+
+    reset = "\033[0m"
+
+    for category, (label, color) in alerts.items():
+        for path in changes[category]:
+            message = f"{label}: {path}"
+
+            logger.warning(message)
+            print(f"{color}[ALERT] {message}{reset}")
+
+
+# WEEK 3: Continuously monitor the folder
+def watch_folder(
+    folder_path,
+    baseline_path,
+    config_path,
+    interval
+):
+    logger = setup_logger()
+
+    ignore_patterns = load_ignore_patterns(config_path)
+
+    baseline = load_baseline(baseline_path)
+
+    if baseline is None:
+        print("Cannot start monitoring without a valid baseline.")
+        logger.error("Monitoring could not start: invalid baseline.")
+        return
+
+    previous_snapshot = build_snapshot(
+        folder_path,
+        ignore_patterns,
+        logger,
+        baseline
+    )
+
+    if previous_snapshot is None:
+        logger.error("Initial folder scan failed.")
+        return
+
+    print("\n===== FILE INTEGRITY MONITOR =====")
+    print(f"Monitoring folder: {folder_path}")
+    print(f"Interval: {interval} seconds")
+    print("Press Ctrl+C to stop monitoring.")
+    print("==================================\n")
+
+    logger.info("File integrity monitoring started.")
+
+    # Compare the current folder with the saved baseline once.
+    initial_changes = compare_snapshots(
+        baseline, previous_snapshot
+    )
+
+    report_watch_changes(initial_changes, logger)
+
+    try:
+        while True:
+            time.sleep(interval)
+
+            current_snapshot = build_snapshot(
+                folder_path,
+                ignore_patterns,
+                logger,
+                previous_snapshot
+            )
+
+            if current_snapshot is None:
+                logger.error("Folder scan failed. Retrying.")
+                continue
+
+            changes = compare_snapshots(
+                previous_snapshot,
+                current_snapshot
+            )
+
+            if any(changes.values()):
+                report_watch_changes(changes, logger)
+
+            previous_snapshot = current_snapshot
+
+    except KeyboardInterrupt:
+        print("\nMonitoring stopped safely.")
+        logger.info("File integrity monitoring stopped by user.")
+
+
 # COMMAND HANDLER
 if __name__ == "__main__":
 
     folder_path = "test_folder"
     baseline_path = "baseline.json"
+    config_path = "config.json"
 
-    if len(sys.argv) != 2:
-        print("Usage: python3 hash_checker.py [scan|baseline|check]")
+    if len(sys.argv) < 2:
+        print(
+            "Usage: python3 hash_checker.py "
+            "[scan|baseline|check|watch]"
+        )
 
-    elif sys.argv[1] == "scan":
+    elif sys.argv[1] == "scan" and len(sys.argv) == 2:
         scan_folder(folder_path)
 
-    elif sys.argv[1] == "baseline":
-        snapshot = build_snapshot(folder_path)
+    elif sys.argv[1] == "baseline" and len(sys.argv) == 2:
+        ignore_patterns = load_ignore_patterns(config_path)
+
+        snapshot = build_snapshot(
+            folder_path,
+            ignore_patterns
+        )
+
         save_baseline(snapshot, baseline_path)
 
-    elif sys.argv[1] == "check":
+    elif sys.argv[1] == "check" and len(sys.argv) == 2:
         baseline = load_baseline(baseline_path)
 
         if baseline is not None:
-            current = build_snapshot(folder_path)
+            ignore_patterns = load_ignore_patterns(config_path)
+
+            current = build_snapshot(
+                folder_path,
+                ignore_patterns,
+                previous_snapshot=baseline
+            )
 
             if current is not None:
                 check_changes(baseline, current)
 
+    elif sys.argv[1] == "watch" and len(sys.argv) in (2, 3):
+        try:
+            interval = float(sys.argv[2]) if len(sys.argv) == 3 else 5
+
+            if interval <= 0:
+                raise ValueError
+
+            watch_folder(
+                folder_path,
+                baseline_path,
+                config_path,
+                interval
+            )
+
+        except ValueError:
+            print("Interval must be a positive number.")
+
     else:
-        print("Unknown command.")
-        print("Available commands: scan, baseline, check")
+        print("Unknown command or incorrect arguments.")
+        print(
+            "Available commands: "
+            "scan, baseline, check, watch"
+        )

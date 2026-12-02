@@ -1,2 +1,6 @@
 __pycache__/
 *.py[cod]
+
+# Week 3 runtime files
+filewatch.log
+hash_checker_week2_backup.py
