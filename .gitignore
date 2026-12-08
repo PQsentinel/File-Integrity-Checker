@@ -1,6 +1,7 @@
 __pycache__/
 *.py[cod]
-
-# Week 3 runtime files
+.pytest_cache/
+.venv/
 filewatch.log
 hash_checker_week2_backup.py
+reports/
