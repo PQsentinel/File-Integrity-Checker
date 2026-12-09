@@ -309,12 +309,17 @@ Although this project demonstrates important file integrity monitoring concepts,
 
 ## Screenshots and Demonstration
 
-Screenshots of the project will be added here to demonstrate:
+### File Integrity Dashboard
 
-1. Automated test results.
-2. Terminal file integrity monitoring alerts.
-3. The FileWatch security dashboard.
-4. Generated integrity reports.
+![Dashboard](screenshots/dashboard.png)
+
+### File Monitoring
+
+![File monitoring terminal](screenshots/monitoring.png)
+
+### Generated Integrity Report
+
+![Integrity report](screenshots/report.png)
 
 ---
 
